@@ -1,0 +1,189 @@
+name: PR description
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  template:
+    name: Check PR description follows the template
+    if: github.event.pull_request.user.login != 'ramnnn2006' && github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # On a new PR, give the issue-comment nudge (contributors.yml) time to post first.
+      - if: github.event.action == 'opened'
+        run: sleep 30
+      # No checkout on purpose: pull_request_target must never run code from the PR.
+      # The description is read from the API, so it is only ever handled as data.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = context.payload.pull_request.number;
+            const MARKER = "<!-- pr-description-check -->";
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            const login = pr.user.login;
+            if (login.toLowerCase() === "ramnnn2006" || pr.user.type === "Bot" || /\[bot\]$/i.test(login)) {
+              core.info("Skipping owner or bot PR.");
+              return;
+            }
+
+            // Placeholder text from .github/PULL_REQUEST_TEMPLATE.md, compared after normalizing whitespace.
+            const PLACEHOLDERS = {
+              behavior: ["What changed for someone running constare."],
+              issue: ["Link the issue, or say there is none."],
+              test: ["The test you added or updated in `tests/`. If this change has no behavior to test, say so."],
+              "bug fix": [
+                "If this fixes a bug, name the command and paste the output from before the change. Delete home directory paths, the agent binary path, secrets, and anything from a real network.",
+              ],
+              explanation: [
+                "If an AI tool drafted any part of this patch, explain what the code does, which files you changed, and why the test failed before the change and passes after it. A patch you cannot explain will be closed.",
+              ],
+            };
+            const norm = (s) => s.replace(/\s+/g, " ").trim();
+            const stripComments = (s) => s.replace(/<!--[\s\S]*?-->/g, "");
+
+            // Drop fenced code blocks so headings or boxes inside them don't count.
+            const stripFences = (text) => {
+              const out = [];
+              let fence = null;
+              for (const line of text.split(/\r?\n/)) {
+                const m = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+                if (fence) {
+                  if (m && m[1][0] === fence[0] && m[1].length >= fence.length) fence = null;
+                  continue;
+                }
+                if (m) { fence = m[1]; continue; }
+                out.push(line);
+              }
+              return out;
+            };
+
+            const sections = new Map();
+            let current = null;
+            for (const line of stripFences(pr.body || "")) {
+              const h = /^\s{0,3}##\s+(.+?)\s*#*\s*$/.exec(line);
+              if (h) {
+                current = h[1].trim().toLowerCase();
+                if (!sections.has(current)) sections.set(current, []);
+              } else if (current !== null) {
+                sections.get(current).push(line);
+              }
+            }
+            const contentOf = (key) => {
+              const lines = sections.get(key);
+              return lines ? norm(stripComments(lines.join("\n"))) : null;
+            };
+            const isPlaceholder = (key, text) => (PLACEHOLDERS[key] || []).some((p) => norm(p) === text);
+
+            const problems = [];
+            const label = (name) => `\`## ${name}\``;
+
+            for (const name of ["Behavior", "Issue", "Test"]) {
+              const key = name.toLowerCase();
+              const text = contentOf(key);
+              if (text === null) problems.push(`${label(name)} is missing.`);
+              else if (!text) problems.push(`${label(name)} is empty.`);
+              else if (isPlaceholder(key, text)) problems.push(`${label(name)} still has the template placeholder text.`);
+            }
+
+            // Bug fix may say N/A, but the section should be there and filled in.
+            {
+              const text = contentOf("bug fix");
+              if (text === null) problems.push(`${label("Bug fix")} is missing (write N/A if this is not a bug fix).`);
+              else if (!text) problems.push(`${label("Bug fix")} is empty (write N/A if this is not a bug fix).`);
+              else if (isPlaceholder("bug fix", text)) problems.push(`${label("Bug fix")} still has the template placeholder text (write N/A if this is not a bug fix).`);
+            }
+
+            // Checks: the section must exist and not be empty. Items may carry notes or be
+            // left out (PR #14 omitted the changelog item), so individual items are not required.
+            {
+              const text = contentOf("checks");
+              if (text === null) problems.push(`${label("Checks")} is missing.`);
+              else if (!text) problems.push(`${label("Checks")} is empty.`);
+            }
+
+            // AI usage: exactly one of the two top-level boxes must be ticked.
+            let aiHelped = false;
+            {
+              const lines = sections.get("ai usage");
+              if (!lines) {
+                problems.push(`${label("AI usage")} is missing.`);
+              } else {
+                const top = /^[-*]\s+\[([ xX])\]\s+(.*)$/;
+                let noAi = null;
+                let helped = null;
+                for (const line of lines) {
+                  const m = top.exec(line);
+                  if (!m) continue;
+                  const ticked = m[1] !== " ";
+                  if (/^No AI tool was used/i.test(m[2])) noAi = ticked;
+                  else if (/^An AI tool helped/i.test(m[2])) helped = ticked;
+                }
+                if (noAi === null || helped === null) {
+                  problems.push(`${label("AI usage")} must keep both boxes: "No AI tool was used for this pull request." and "An AI tool helped draft this pull request."`);
+                } else if (noAi === helped) {
+                  problems.push(`${label("AI usage")}: tick exactly one of "No AI tool was used for this pull request." and "An AI tool helped draft this pull request."`);
+                } else if (helped) {
+                  aiHelped = true;
+                  const modelLine = lines.find((l) => /\*\*Model \/ tool\*\*\s*:/i.test(l));
+                  const model = modelLine ? norm(stripComments(modelLine.replace(/^.*?\*\*Model \/ tool\*\*\s*:/i, ""))) : "";
+                  if (!model) problems.push(`${label("AI usage")}: fill in **Model / tool**.`);
+                  const understood = lines.some((l) =>
+                    /^\s+[-*]\s+\[[xX]\]\s+I understand every line of this diff/.test(l));
+                  if (!understood) {
+                    problems.push(`${label("AI usage")}: tick "I understand every line of this diff, verified the code is valid, and added or updated valid tests".`);
+                  }
+                }
+              }
+            }
+
+            if (aiHelped) {
+              const text = contentOf("explanation");
+              if (text === null) problems.push(`${label("Explanation")} is missing (required when an AI tool helped).`);
+              else if (!text) problems.push(`${label("Explanation")} is empty (required when an AI tool helped).`);
+              else if (isPlaceholder("explanation", text)) problems.push(`${label("Explanation")} still has the template placeholder text.`);
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: prNumber, per_page: 100,
+            });
+            const previous = comments.find((c) => c.user && c.user.type === "Bot" && (c.body || "").includes(MARKER));
+            const star = "⭐If you like the project, a *star* on the repo would mean a lot.";
+
+            if (problems.length === 0) {
+              core.info("PR description follows the template.");
+              if (previous && !previous.body.includes("now follows the template")) {
+                await github.rest.issues.updateComment({
+                  owner, repo, comment_id: previous.id,
+                  body: [MARKER, `Thanks @${login}, this PR description now follows the template.`, "", star].join("\n"),
+                });
+              }
+              return;
+            }
+
+            const templateUrl = "https://github.com/" + owner + "/" + repo + "/blob/main/.github/PULL_REQUEST_TEMPLATE.md";
+            const body = [
+              MARKER,
+              `Thanks for the PR, @${login}! The description doesn't follow the pull request template yet:`,
+              "",
+              ...problems.map((p) => `- ${p}`),
+              "",
+              `Please edit the description to match [.github/PULL_REQUEST_TEMPLATE.md](${templateUrl}). This check runs again when the description is edited.`,
+              "",
+              star,
+            ].join("\n");
+
+            if (previous) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            }
+            core.setFailed("PR description does not follow the template: " + problems.join(" "));

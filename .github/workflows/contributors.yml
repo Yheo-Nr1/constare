@@ -1,0 +1,148 @@
+name: Contributors
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, reopened]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  welcome:
+    name: Welcome first-time commenters
+    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const OWNER = "ramnnn2006";
+            const { owner, repo } = context.repo;
+            const comment = context.payload.comment;
+            const issue = context.payload.issue;
+            const user = comment.user;
+
+            const isBot = (u) => !u || u.type === "Bot" || /\[bot\]$/i.test(u.login || "");
+            const same = (a, b) => (a || "").toLowerCase() === (b || "").toLowerCase();
+
+            if (isBot(user) || same(user.login, OWNER)) {
+              core.info("Skipping owner or bot comment.");
+              return;
+            }
+            const login = user.login;
+
+            // Anything the user did in the repo before this comment counts as earlier activity.
+            const before = (item) =>
+              item.created_at < comment.created_at ||
+              (item.created_at === comment.created_at && item.id < comment.id);
+
+            const opened = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, creator: login, state: "all", per_page: 100,
+            });
+            if (opened.some(before)) {
+              core.info(`@${login} opened an issue or PR before; not a first visit.`);
+              return;
+            }
+
+            const allComments = await github.paginate(github.rest.issues.listCommentsForRepo, {
+              owner, repo, per_page: 100,
+            });
+            if (allComments.some((c) => c.id !== comment.id && c.user && same(c.user.login, login) && before(c))) {
+              core.info(`@${login} commented before; not a first visit.`);
+              return;
+            }
+
+            const welcomePrefix = `Hey @${login}, welcome to constare`.toLowerCase();
+            if (allComments.some((c) => c.id !== comment.id && (c.body || "").toLowerCase().startsWith(welcomePrefix))) {
+              core.info(`@${login} was already welcomed.`);
+              return;
+            }
+
+            const body = [
+              `Hey @${login}, welcome to constare, and thanks for jumping in! CONTRIBUTING.md has everything you need to get set up, and feel free to ask here if anything is unclear.`,
+              "",
+              "⭐If you like the project, a *star* on the repo would mean a lot.",
+            ].join("\n");
+            await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body });
+
+  nudge:
+    name: Ask PR authors to comment on the issue
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No checkout on purpose: pull_request_target must never run code from the PR.
+      # On a new PR this checks that PR; on a manual or scheduled run it sweeps every open PR.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const OWNER = "ramnnn2006";
+            const MARKER = "<!-- issue-comment-nudge -->";
+            const { owner, repo } = context.repo;
+
+            const isBot = (u) => !u || u.type === "Bot" || /\[bot\]$/i.test(u.login || "");
+            const same = (a, b) => (a || "").toLowerCase() === (b || "").toLowerCase();
+            const star = "⭐If you like the project, a *star* on the repo would mean a lot.";
+
+            async function nudge(pr) {
+              const user = pr.user;
+              if (isBot(user) || same(user.login, OWNER)) {
+                core.info(`#${pr.number}: skipping owner or bot PR.`);
+                return;
+              }
+              const login = user.login;
+
+              const prComments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: pr.number, per_page: 100,
+              });
+              if (prComments.some((c) => (c.body || "").includes(MARKER) || (c.body || "").includes("PRs without a comment on their issue aren't monitored"))) {
+                core.info(`#${pr.number}: already nudged.`);
+                return;
+              }
+
+              const text = `${pr.title || ""}\n${pr.body || ""}`;
+              // Prefer an explicit closing reference, then fall back to any #N.
+              const keyword = /\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b:?\s+#(\d+)/i.exec(text);
+              const any = /(?:^|[^\w/&])#(\d+)\b/.exec(text);
+              let linked = keyword ? Number(keyword[1]) : any ? Number(any[1]) : null;
+              if (linked === pr.number) linked = null;
+
+              if (linked !== null) {
+                try {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
+                    owner, repo, issue_number: linked, per_page: 100,
+                  });
+                  if (comments.some((c) => c.user && same(c.user.login, login))) {
+                    core.info(`#${pr.number}: @${login} already commented on #${linked}.`);
+                    return;
+                  }
+                } catch (err) {
+                  if (err.status !== 404 && err.status !== 410) throw err;
+                  core.info(`#${pr.number}: #${linked} does not exist; treating the PR as unlinked.`);
+                  linked = null;
+                }
+              }
+
+              const ask = linked !== null
+                ? `Thanks for the PR, @${login}! Please also drop a comment on #${linked} saying you're working on it, so we can keep track. PRs without a comment on their issue aren't monitored.`
+                : `Thanks for the PR, @${login}! Please link the issue this addresses (e.g. "Fixes #N") and drop a comment on that issue too, so we can keep track. PRs without a comment on their issue aren't monitored.`;
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: pr.number, body: [MARKER, ask, "", star].join("\n"),
+              });
+              core.info(`#${pr.number}: nudged @${login}.`);
+            }
+
+            if (context.eventName === "pull_request_target") {
+              await nudge(context.payload.pull_request);
+            } else {
+              const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: "open", per_page: 100 });
+              for (const pr of prs) await nudge(pr);
+            }
